@@ -1,0 +1,1698 @@
+#Requires -Version 5.0
+
+<#
+.SYNOPSIS
+    Lock Screen Master Script
+
+.DESCRIPTION
+    Install:
+      - Cleans deployed lock-screen images
+      - Verifies images exist
+      - Sets an initial lock-screen image
+      - Installs a permanent copy of this script
+      - Creates a Scheduled Task in DISABLED state
+      - Verifies the Scheduled Task
+      - Enables the Scheduled Task
+
+    Rotate:
+      - Verifies images exist
+      - Selects a different random image when possible
+      - Updates LockScreenImagePath
+      - Updates LockScreenImageUrl
+      - Updates LockScreenImageStatus
+      - Verifies all registry values
+      - Resets SystemData permissions
+      - Logs the result
+
+    Remove:
+      - Removes the Scheduled Task
+      - Removes PersonalizationCSP registry values
+      - Does not delete the image files
+
+.NOTES
+    Designed for Windows PowerShell 5.1.
+    Designed to run as SYSTEM or Administrator.
+
+    Version 2.1 changes:
+      - Install now skips machines that already have a healthy, current
+        deployment (exit 0). Use -Force to reinstall anyway.
+      - Write-Log now writes to the host instead of the output stream, so
+        function return values (success/failure) are reliable.
+
+    Version 2.0 changes:
+      - Fixed trigger creation: -At now receives a DateTime (PS 5.1 requirement).
+      - Fixed -MultipleInstances value (Ignore -> IgnoreNew).
+      - Added log rotation: log rolls to LockscreenMaster.old.log at 5 MB.
+#>
+
+[CmdletBinding()]
+param (
+    [ValidateSet("Install", "Rotate", "Remove")]
+    [string]$Action = "Install",
+
+    [string]$ImageFolder = "C:\ProgramData\Lockscreen\Slideshow",
+
+    [string]$ScriptFolder = "C:\ProgramData\Lockscreen\LockscreenMasterScript",
+
+    [string]$ScriptPath = "C:\ProgramData\Lockscreen\LockscreenMasterScript\LockscreenMaster.ps1",
+
+    [string]$TaskName = "Lock Screen Image Rotation",
+
+    # Reinstall even if a healthy, current deployment is detected.
+    [switch]$Force
+)
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+$ErrorActionPreference = "Stop"
+
+# Bump this whenever the script changes. Install compares it with the
+# installed permanent copy and reinstalls when they differ.
+$ScriptVersion = "2.1"
+
+$RegistryPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP"
+
+$LogFolder = "C:\ProgramData\Lockscreen\LockscreenMasterScript"
+
+$LogPath = Join-Path $LogFolder "LockscreenMaster.log"
+
+$LogMaxSizeMB = 5
+
+$ImageExtensions = @(
+    "*.jpg",
+    "*.jpeg",
+    "*.png",
+    "*.bmp",
+    "*.gif"
+)
+
+# Fixed clock times.
+# 12 executions per day:
+# 00:00, 02:00, 04:00, 06:00,
+# 08:00, 10:00, 12:00, 14:00,
+# 16:00, 18:00, 20:00, 22:00
+
+$RotationHours = @(
+    0,
+    2,
+    4,
+    6,
+    8,
+    10,
+    12,
+    14,
+    16,
+    18,
+    20,
+    22
+)
+
+# ============================================================
+# LOGGING
+# ============================================================
+
+function Invoke-LogRotation {
+
+    try {
+        if (Test-Path $LogPath) {
+
+            $size = (Get-Item $LogPath -ErrorAction Stop).Length
+
+            if ($size -gt ($LogMaxSizeMB * 1MB)) {
+
+                $oldLog = Join-Path $LogFolder "LockscreenMaster.old.log"
+
+                Move-Item `
+                    -Path $LogPath `
+                    -Destination $oldLog `
+                    -Force `
+                    -ErrorAction Stop
+            }
+        }
+    }
+    catch {
+        # Log rotation failure must not stop the lock-screen process.
+    }
+}
+
+function Initialize-Logging {
+
+    try {
+        if (-not (Test-Path $LogFolder)) {
+            New-Item -Path $LogFolder -ItemType Directory -Force | Out-Null
+        }
+
+        if (-not (Test-Path $LogPath)) {
+            New-Item -Path $LogPath -ItemType File -Force | Out-Null
+        }
+    }
+    catch {
+        # Logging failure should never prevent the script itself
+        # from attempting to continue.
+    }
+}
+
+function Write-Log {
+
+    param (
+        [string]$Message,
+
+        [ValidateSet("INFO", "WARN", "ERROR")]
+        [string]$Level = "INFO"
+    )
+
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $computer = $env:COMPUTERNAME
+
+    $line = "[{0}] [{1}] [{2}] {3}" -f $timestamp, $Level, $computer, $Message
+
+    # Write-Host, not Write-Output: anything written to the output stream
+    # inside a function becomes part of that function's return value.
+    Write-Host $line
+
+    try {
+        Add-Content -Path $LogPath -Value $line -ErrorAction SilentlyContinue
+    }
+    catch {
+    }
+}
+
+# ============================================================
+# PRIVILEGE CHECK
+# ============================================================
+
+function Test-IsElevated {
+
+    try {
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+
+        $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+
+        return $principal.IsInRole(
+            [System.Security.Principal.WindowsBuiltInRole]::Administrator
+        )
+    }
+    catch {
+        return $false
+    }
+}
+
+# ============================================================
+# IMAGE FUNCTIONS
+# ============================================================
+
+function Get-AllImages {
+
+    param (
+        [string]$FolderPath
+    )
+
+    $images = @()
+
+    if (-not (Test-Path $FolderPath)) {
+        return @()
+    }
+
+    foreach ($extension in $ImageExtensions) {
+
+        $found = Get-ChildItem `
+            -Path $FolderPath `
+            -Filter $extension `
+            -File `
+            -ErrorAction SilentlyContinue
+
+        if ($null -ne $found) {
+            $images += $found
+        }
+    }
+
+    return @($images)
+}
+
+function Test-ImageFolder {
+
+    if (-not (Test-Path $ImageFolder)) {
+
+        Write-Log "Image folder does not exist: $ImageFolder" "ERROR"
+
+        return $false
+    }
+
+    $images = Get-AllImages -FolderPath $ImageFolder
+
+    if ($images.Count -eq 0) {
+
+        Write-Log "No supported images found in image folder." "ERROR"
+
+        return $false
+    }
+
+    Write-Log "Verified $($images.Count) image(s)."
+
+    return $true
+}
+
+# ============================================================
+# CLEANUP
+# ============================================================
+
+function Invoke-ImageCleanup {
+
+    Write-Log "Beginning image-folder cleanup."
+
+    if (-not (Test-Path $ImageFolder)) {
+
+        Write-Log "Image folder does not exist. Creating it."
+
+        try {
+            New-Item `
+                -Path $ImageFolder `
+                -ItemType Directory `
+                -Force | Out-Null
+
+            Write-Log "Image folder created."
+        }
+        catch {
+
+            Write-Log `
+                "Failed to create image folder: $($_.Exception.Message)" `
+                "ERROR"
+
+            return $false
+        }
+    }
+
+    # --------------------------------------------------------
+    # Move images from subfolders into root
+    # --------------------------------------------------------
+
+    Write-Log "Searching subfolders for images."
+
+    try {
+
+        $nestedImages = @(
+            Get-ChildItem `
+                -Path $ImageFolder `
+                -File `
+                -Recurse `
+                -ErrorAction SilentlyContinue |
+            Where-Object {
+                $ImageFolder `
+                    -ne $_.DirectoryName.TrimEnd('\')
+            } |
+            Where-Object {
+                $ImageExtensions -contains ("*" + $_.Extension)
+            }
+        )
+
+        foreach ($image in $nestedImages) {
+
+            $destination = Join-Path `
+                -Path $ImageFolder `
+                -ChildPath $image.Name
+
+            $counter = 1
+
+            while (Test-Path $destination) {
+
+                $baseName = $image.BaseName
+
+                $extension = $image.Extension
+
+                $destination = Join-Path `
+                    -Path $ImageFolder `
+                    -ChildPath "$baseName-$counter$extension"
+
+                $counter++
+            }
+
+            Move-Item `
+                -Path $image.FullName `
+                -Destination $destination `
+                -Force
+
+            Write-Log "Moved image to root: $($image.Name)"
+        }
+    }
+    catch {
+
+        Write-Log `
+            "Image movement failed: $($_.Exception.Message)" `
+            "ERROR"
+
+        return $false
+    }
+
+    # --------------------------------------------------------
+    # Delete ZIP files
+    # --------------------------------------------------------
+
+    Write-Log "Removing ZIP files."
+
+    try {
+
+        $zipFiles = Get-ChildItem `
+            -Path $ImageFolder `
+            -Filter "*.zip" `
+            -File `
+            -Recurse `
+            -ErrorAction SilentlyContinue
+
+        foreach ($zip in $zipFiles) {
+
+            Remove-Item `
+                -Path $zip.FullName `
+                -Force `
+                -ErrorAction Stop
+
+            Write-Log "Removed ZIP: $($zip.FullName)"
+        }
+    }
+    catch {
+
+        Write-Log `
+            "ZIP cleanup encountered an error: $($_.Exception.Message)" `
+            "WARN"
+    }
+
+    # --------------------------------------------------------
+    # Remove subfolders
+    # --------------------------------------------------------
+
+    Write-Log "Removing remaining subfolders."
+
+    try {
+
+        $directories = Get-ChildItem `
+            -Path $ImageFolder `
+            -Directory `
+            -Recurse `
+            -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending
+
+        foreach ($directory in $directories) {
+
+            try {
+
+                Remove-Item `
+                    -Path $directory.FullName `
+                    -Recurse `
+                    -Force `
+                    -ErrorAction Stop
+
+                Write-Log "Removed subfolder: $($directory.FullName)"
+            }
+            catch {
+
+                Write-Log `
+                    "Could not remove subfolder $($directory.FullName): $($_.Exception.Message)" `
+                    "WARN"
+            }
+        }
+    }
+    catch {
+
+        Write-Log `
+            "Subfolder cleanup encountered an error: $($_.Exception.Message)" `
+            "WARN"
+    }
+
+    # --------------------------------------------------------
+    # Verify cleanup
+    # --------------------------------------------------------
+
+    $remainingImages = Get-AllImages -FolderPath $ImageFolder
+
+    $remainingSubfolders = @(
+        Get-ChildItem `
+            -Path $ImageFolder `
+            -Directory `
+            -ErrorAction SilentlyContinue
+    )
+
+    $remainingZips = @(
+        Get-ChildItem `
+            -Path $ImageFolder `
+            -Filter "*.zip" `
+            -File `
+            -Recurse `
+            -ErrorAction SilentlyContinue
+    )
+
+    Write-Log "Images in root: $($remainingImages.Count)"
+    Write-Log "Remaining subfolders: $($remainingSubfolders.Count)"
+    Write-Log "Remaining ZIP files: $($remainingZips.Count)"
+
+    if ($remainingImages.Count -eq 0) {
+
+        Write-Log "Cleanup completed but no images remain." "ERROR"
+
+        return $false
+    }
+
+    if ($remainingSubfolders.Count -gt 0) {
+
+        Write-Log `
+            "Warning: subfolders remain after cleanup." `
+            "WARN"
+    }
+
+    if ($remainingZips.Count -gt 0) {
+
+        Write-Log `
+            "Warning: ZIP files remain after cleanup." `
+            "WARN"
+    }
+
+    Write-Log "Image cleanup completed successfully."
+
+    return $true
+}
+
+# ============================================================
+# REGISTRY FUNCTIONS
+# ============================================================
+
+function Set-LockScreenRegistry {
+
+    param (
+        [string]$ImagePath
+    )
+
+    Write-Log "Writing lock-screen registry values."
+
+    if (-not (Test-Path $ImagePath)) {
+
+        Write-Log `
+            "Selected image does not exist: $ImagePath" `
+            "ERROR"
+
+        return $false
+    }
+
+    try {
+
+        if (-not (Test-Path $RegistryPath)) {
+
+            New-Item `
+                -Path $RegistryPath `
+                -Force | Out-Null
+        }
+
+        # The Path value.
+        New-ItemProperty `
+            -Path $RegistryPath `
+            -Name "LockScreenImagePath" `
+            -Value $ImagePath `
+            -PropertyType String `
+            -Force | Out-Null
+
+        # The URL value.
+        #
+        # In testing, Windows did not reliably apply the image
+        # unless this value was also set.
+        New-ItemProperty `
+            -Path $RegistryPath `
+            -Name "LockScreenImageUrl" `
+            -Value $ImagePath `
+            -PropertyType String `
+            -Force | Out-Null
+
+        # Status.
+        New-ItemProperty `
+            -Path $RegistryPath `
+            -Name "LockScreenImageStatus" `
+            -Value 1 `
+            -PropertyType DWord `
+            -Force | Out-Null
+
+        Write-Log "Registry values written successfully."
+    }
+    catch {
+
+        Write-Log `
+            "Failed writing registry values: $($_.Exception.Message)" `
+            "ERROR"
+
+        return $false
+    }
+
+    # --------------------------------------------------------
+    # Verify registry
+    # --------------------------------------------------------
+
+    try {
+
+        $registry = Get-ItemProperty `
+            -Path $RegistryPath `
+            -ErrorAction Stop
+
+        $verifiedPath = [string]$registry.LockScreenImagePath
+
+        $verifiedUrl = [string]$registry.LockScreenImageUrl
+
+        $verifiedStatus = [int]$registry.LockScreenImageStatus
+
+        Write-Log "Registry LockScreenImagePath: $verifiedPath"
+        Write-Log "Registry LockScreenImageUrl: $verifiedUrl"
+        Write-Log "Registry LockScreenImageStatus: $verifiedStatus"
+
+        if (
+            $verifiedPath -ne $ImagePath -or
+            $verifiedUrl -ne $ImagePath -or
+            $verifiedStatus -ne 1
+        ) {
+
+            Write-Log `
+                "Registry verification failed." `
+                "ERROR"
+
+            return $false
+        }
+
+        Write-Log "Registry verification passed."
+
+        return $true
+    }
+    catch {
+
+        Write-Log `
+            "Registry verification failed: $($_.Exception.Message)" `
+            "ERROR"
+
+        return $false
+    }
+}
+
+# ============================================================
+# SYSTEMDATA
+# ============================================================
+
+function Reset-SystemDataPermissions {
+
+    Write-Log "Attempting SystemData permission reset."
+
+    $systemDataPath = "C:\ProgramData\Microsoft\Windows\SystemData"
+
+    if (-not (Test-Path $systemDataPath)) {
+
+        Write-Log "SystemData path does not exist. Skipping."
+
+        return
+    }
+
+    try {
+
+        & icacls.exe `
+            $systemDataPath `
+            /reset `
+            /t `
+            /c `
+            /l 2>&1 | Out-Null
+
+        if ($LASTEXITCODE -eq 0) {
+
+            Write-Log "SystemData permissions reset."
+        }
+        else {
+
+            Write-Log `
+                "SystemData permission reset returned exit code $LASTEXITCODE." `
+                "WARN"
+        }
+    }
+    catch {
+
+        Write-Log `
+            "SystemData permission reset failed: $($_.Exception.Message)" `
+            "WARN"
+    }
+}
+
+# ============================================================
+# CURRENT IMAGE
+# ============================================================
+
+function Get-CurrentLockScreenImage {
+
+    try {
+
+        if (-not (Test-Path $RegistryPath)) {
+            return $null
+        }
+
+        $registry = Get-ItemProperty `
+            -Path $RegistryPath `
+            -ErrorAction Stop
+
+        if ($registry.LockScreenImagePath) {
+
+            return [string]$registry.LockScreenImagePath
+        }
+    }
+    catch {
+
+        Write-Log `
+            "Unable to determine current lock-screen image: $($_.Exception.Message)" `
+            "WARN"
+    }
+
+    return $null
+}
+
+# ============================================================
+# ROTATION
+# ============================================================
+
+function Invoke-LockScreenRotation {
+
+    param (
+        [string]$RotationType = "Scheduled"
+    )
+
+    Write-Log "Beginning lock-screen image rotation."
+    Write-Log "Rotation type: $RotationType"
+
+    # --------------------------------------------------------
+    # Verify image folder
+    # --------------------------------------------------------
+
+    if (-not (Test-ImageFolder)) {
+
+        Write-Log `
+            "Rotation aborted because no images are available." `
+            "ERROR"
+
+        return $false
+    }
+
+    $images = Get-AllImages -FolderPath $ImageFolder
+
+    Write-Log "Images available: $($images.Count)"
+
+    if ($images.Count -eq 0) {
+
+        Write-Log "No images available. Aborting rotation." "ERROR"
+
+        return $false
+    }
+
+    # --------------------------------------------------------
+    # Determine current image
+    # --------------------------------------------------------
+
+    $currentImage = Get-CurrentLockScreenImage
+
+    if ($currentImage) {
+
+        Write-Log "Current registry image: $currentImage"
+    }
+    else {
+
+        Write-Log "No current registry image detected."
+    }
+
+    # --------------------------------------------------------
+    # Prefer an image different from current
+    # --------------------------------------------------------
+
+    $availableImages = @(
+        $images |
+        Where-Object {
+            $_.FullName -ne $currentImage
+        }
+    )
+
+    if ($availableImages.Count -gt 0) {
+
+        $selectedImage = Get-Random -InputObject $availableImages
+    }
+    else {
+
+        # Only one image exists.
+        $selectedImage = Get-Random -InputObject $images
+
+        Write-Log `
+            "Only one usable image exists; current image may be retained." `
+            "WARN"
+    }
+
+    Write-Log "Selected image: $($selectedImage.FullName)"
+    Write-Log "Selected image size: $([math]::Round($selectedImage.Length / 1KB)) KB"
+
+    # --------------------------------------------------------
+    # Final file check immediately before registry update
+    # --------------------------------------------------------
+
+    if (-not (Test-Path $selectedImage.FullName)) {
+
+        Write-Log `
+            "Selected image disappeared before registry update." `
+            "ERROR"
+
+        return $false
+    }
+
+    # --------------------------------------------------------
+    # Write registry
+    # --------------------------------------------------------
+
+    $registrySuccess = Set-LockScreenRegistry `
+        -ImagePath $selectedImage.FullName
+
+    if (-not $registrySuccess) {
+
+        Write-Log `
+            "Lock-screen registry update failed." `
+            "ERROR"
+
+        return $false
+    }
+
+    # --------------------------------------------------------
+    # Refresh permissions/cache handling
+    # --------------------------------------------------------
+
+    Reset-SystemDataPermissions
+
+    Write-Log "Lock-screen rotation completed successfully."
+
+    return $true
+}
+
+# ============================================================
+# PERMANENT SCRIPT INSTALLATION
+# ============================================================
+
+function Install-PermanentScript {
+
+    Write-Log "Installing permanent master script."
+
+    try {
+
+        if (-not (Test-Path $ScriptFolder)) {
+
+            New-Item `
+                -Path $ScriptFolder `
+                -ItemType Directory `
+                -Force | Out-Null
+        }
+
+        # Try the standard PowerShell script path first.
+        $sourceScript = $PSCommandPath
+
+        if ([string]::IsNullOrWhiteSpace($sourceScript)) {
+
+            $sourceScript = $MyInvocation.MyCommand.Path
+        }
+
+        if ([string]::IsNullOrWhiteSpace($sourceScript)) {
+
+            Write-Log `
+                "Unable to determine current script path." `
+                "ERROR"
+
+            return $false
+        }
+
+        if (-not (Test-Path $sourceScript)) {
+
+            Write-Log `
+                "Current script path does not exist: $sourceScript" `
+                "ERROR"
+
+            return $false
+        }
+
+        Copy-Item `
+            -Path $sourceScript `
+            -Destination $ScriptPath `
+            -Force
+
+        if (-not (Test-Path $ScriptPath)) {
+
+            Write-Log `
+                "Permanent script was not created." `
+                "ERROR"
+
+            return $false
+        }
+
+        $fileInfo = Get-Item $ScriptPath
+
+        if ($fileInfo.Length -lt 1000) {
+
+            Write-Log `
+                "Permanent script appears suspiciously small: $($fileInfo.Length) bytes." `
+                "ERROR"
+
+            return $false
+        }
+
+        Write-Log `
+            "Permanent master script installed: $($fileInfo.Length) bytes"
+
+        return $true
+    }
+    catch {
+
+        Write-Log `
+            "Permanent script installation failed: $($_.Exception.Message)" `
+            "ERROR"
+
+        return $false
+    }
+}
+
+# ============================================================
+# SCHEDULED TASK
+# ============================================================
+
+function Remove-ExistingScheduledTask {
+
+    Write-Log "Checking for existing Scheduled Task."
+
+    try {
+
+        $existingTask = Get-ScheduledTask `
+            -TaskName $TaskName `
+            -ErrorAction SilentlyContinue
+
+        if ($null -ne $existingTask) {
+
+            Write-Log "Existing task found. Removing it."
+
+            Unregister-ScheduledTask `
+                -TaskName $TaskName `
+                -Confirm:$false `
+                -ErrorAction Stop
+
+            Start-Sleep -Seconds 2
+
+            $verifyRemoval = Get-ScheduledTask `
+                -TaskName $TaskName `
+                -ErrorAction SilentlyContinue
+
+            if ($null -ne $verifyRemoval) {
+
+                Write-Log `
+                    "Existing task could not be completely removed." `
+                    "ERROR"
+
+                return $false
+            }
+
+            Write-Log "Existing task removed."
+        }
+        else {
+
+            Write-Log "No existing Scheduled Task found."
+        }
+
+        return $true
+    }
+    catch {
+
+        Write-Log `
+            "Failed removing existing Scheduled Task: $($_.Exception.Message)" `
+            "ERROR"
+
+        return $false
+    }
+}
+
+function New-RotationTriggers {
+
+    $triggers = @()
+
+    foreach ($hour in $RotationHours) {
+
+        # -At requires a DateTime in Windows PowerShell 5.1,
+        # not a TimeSpan. Only the time-of-day portion is used
+        # by a daily trigger.
+        $triggerTime = (Get-Date).Date.AddHours($hour)
+
+        $trigger = New-ScheduledTaskTrigger `
+            -Daily `
+            -At $triggerTime
+
+        $triggers += $trigger
+    }
+
+    return $triggers
+}
+
+function Install-ScheduledTaskDisabled {
+
+    Write-Log "Creating Scheduled Task in DISABLED state."
+
+    try {
+
+        $powershellPath = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+        if (-not (Test-Path $powershellPath)) {
+
+            Write-Log `
+                "PowerShell executable not found: $powershellPath" `
+                "ERROR"
+
+            return $false
+        }
+
+        $argumentString = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ScriptPath`" -Action Rotate"
+
+        $actionObject = New-ScheduledTaskAction `
+            -Execute $powershellPath `
+            -Argument $argumentString
+
+        $triggers = New-RotationTriggers
+
+        # StartWhenAvailable allows a missed scheduled time to
+        # become eligible when the endpoint comes back online.
+        $settingsObject = New-ScheduledTaskSettingsSet `
+            -StartWhenAvailable `
+            -AllowStartIfOnBatteries `
+            -DontStopIfGoingOnBatteries `
+            -MultipleInstances IgnoreNew `
+            -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+
+        $principalObject = New-ScheduledTaskPrincipal `
+            -UserId "SYSTEM" `
+            -LogonType ServiceAccount `
+            -RunLevel Highest
+
+        $taskObject = New-ScheduledTask `
+            -Action $actionObject `
+            -Trigger $triggers `
+            -Settings $settingsObject `
+            -Principal $principalObject `
+            -Description "Rotates the Windows lock-screen image at fixed clock times."
+
+        Register-ScheduledTask `
+            -TaskName $TaskName `
+            -InputObject $taskObject `
+            -Force `
+            -ErrorAction Stop | Out-Null
+
+        Write-Log "Scheduled Task created."
+
+        # Explicitly disable it.
+        Disable-ScheduledTask `
+            -TaskName $TaskName `
+            -ErrorAction Stop | Out-Null
+
+        Write-Log "Scheduled Task explicitly disabled."
+
+        return $true
+    }
+    catch {
+
+        Write-Log `
+            "Scheduled Task creation failed: $($_.Exception.Message)" `
+            "ERROR"
+
+        return $false
+    }
+}
+
+# ============================================================
+# SCHEDULED TASK VERIFICATION
+# ============================================================
+
+function Test-ScheduledTaskConfiguration {
+
+    Write-Log "Verifying Scheduled Task configuration."
+
+    try {
+
+        $task = Get-ScheduledTask `
+            -TaskName $TaskName `
+            -ErrorAction Stop
+
+        $info = Get-ScheduledTaskInfo `
+            -TaskName $TaskName `
+            -ErrorAction Stop
+
+        Write-Log "Task state: $($task.State)"
+
+        if ($task.Principal.UserId) {
+            Write-Log "Task user: $($task.Principal.UserId)"
+        }
+
+        Write-Log "Task run level: $($task.Principal.RunLevel)"
+
+        $taskAction = $task.Actions | Select-Object -First 1
+
+        if ($null -eq $taskAction) {
+
+            Write-Log "Task has no action." "ERROR"
+
+            return $false
+        }
+
+        Write-Log "Task executable: $($taskAction.Execute)"
+        Write-Log "Task arguments: $($taskAction.Arguments)"
+
+        $triggerCount = @($task.Triggers).Count
+
+        Write-Log "Task trigger count: $triggerCount"
+
+        # ----------------------------------------------------
+        # Required checks
+        # ----------------------------------------------------
+
+        if ($triggerCount -ne 12) {
+
+            Write-Log `
+                "Expected 12 triggers but found $triggerCount." `
+                "ERROR"
+
+            return $false
+        }
+
+        if ($task.Principal.UserId -ne "SYSTEM") {
+
+            Write-Log `
+                "Task is not configured to run as SYSTEM." `
+                "ERROR"
+
+            return $false
+        }
+
+        if ($task.Principal.RunLevel -ne "Highest") {
+
+            Write-Log `
+                "Task is not configured for Highest run level." `
+                "ERROR"
+
+            return $false
+        }
+
+        if ($taskAction.Execute -ne "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe") {
+
+            Write-Log `
+                "Task executable is not the expected Windows PowerShell executable." `
+                "ERROR"
+
+            return $false
+        }
+
+        if ($taskAction.Arguments -notlike "*-Action Rotate*") {
+
+            Write-Log `
+                "Task does not explicitly specify -Action Rotate." `
+                "ERROR"
+
+            return $false
+        }
+
+        if ($taskAction.Arguments -notlike "*$ScriptPath*") {
+
+            Write-Log `
+                "Task does not point to the permanent master script." `
+                "ERROR"
+
+            return $false
+        }
+
+        Write-Log "All Scheduled Task checks passed."
+
+        return $true
+    }
+    catch {
+
+        Write-Log `
+            "Scheduled Task verification failed: $($_.Exception.Message)" `
+            "ERROR"
+
+        return $false
+    }
+}
+
+# ============================================================
+# ENABLE TASK
+# ============================================================
+
+function Enable-RotationTask {
+
+    Write-Log "Enabling Scheduled Task."
+
+    try {
+
+        Enable-ScheduledTask `
+            -TaskName $TaskName `
+            -ErrorAction Stop | Out-Null
+
+        Start-Sleep -Seconds 2
+
+        $task = Get-ScheduledTask `
+            -TaskName $TaskName `
+            -ErrorAction Stop
+
+        Write-Log "Final task state: $($task.State)"
+
+        if ($task.State -eq "Disabled") {
+
+            Write-Log `
+                "Scheduled Task failed to enable." `
+                "ERROR"
+
+            return $false
+        }
+
+        Write-Log "Scheduled Task is ENABLED."
+
+        return $true
+    }
+    catch {
+
+        Write-Log `
+            "Failed to enable Scheduled Task: $($_.Exception.Message)" `
+            "ERROR"
+
+        return $false
+    }
+}
+
+# ============================================================
+# NEXT RUN INFORMATION
+# ============================================================
+
+function Get-NextScheduledRun {
+
+    try {
+
+        $taskInfo = Get-ScheduledTaskInfo `
+            -TaskName $TaskName `
+            -ErrorAction Stop
+
+        if ($taskInfo.NextRunTime) {
+
+            Write-Log `
+                "Next Task Scheduler run: $($taskInfo.NextRunTime)"
+        }
+        else {
+
+            Write-Log `
+                "Task Scheduler did not report a next run time." `
+                "WARN"
+        }
+    }
+    catch {
+
+        Write-Log `
+            "Unable to determine next Scheduled Task run: $($_.Exception.Message)" `
+            "WARN"
+    }
+}
+
+# ============================================================
+# REMOVE
+# ============================================================
+
+function Remove-LockScreenConfiguration {
+
+    Write-Log "Beginning removal operation."
+
+    try {
+
+        $existingTask = Get-ScheduledTask `
+            -TaskName $TaskName `
+            -ErrorAction SilentlyContinue
+
+        if ($null -ne $existingTask) {
+
+            Unregister-ScheduledTask `
+                -TaskName $TaskName `
+                -Confirm:$false `
+                -ErrorAction Stop
+
+            Write-Log "Scheduled Task removed."
+        }
+        else {
+
+            Write-Log "Scheduled Task was not present."
+        }
+    }
+    catch {
+
+        Write-Log `
+            "Failed removing Scheduled Task: $($_.Exception.Message)" `
+            "ERROR"
+    }
+
+    try {
+
+        if (Test-Path $RegistryPath) {
+
+            Remove-ItemProperty `
+                -Path $RegistryPath `
+                -Name "LockScreenImagePath" `
+                -Force `
+                -ErrorAction SilentlyContinue
+
+            Remove-ItemProperty `
+                -Path $RegistryPath `
+                -Name "LockScreenImageUrl" `
+                -Force `
+                -ErrorAction SilentlyContinue
+
+            Remove-ItemProperty `
+                -Path $RegistryPath `
+                -Name "LockScreenImageStatus" `
+                -Force `
+                -ErrorAction SilentlyContinue
+
+            Write-Log "PersonalizationCSP lock-screen values removed."
+        }
+    }
+    catch {
+
+        Write-Log `
+            "Failed removing registry values: $($_.Exception.Message)" `
+            "ERROR"
+    }
+
+    Write-Log "Removal operation completed."
+
+    return $true
+}
+
+# ============================================================
+# EXISTING DEPLOYMENT CHECK
+# ============================================================
+
+function Test-ExistingDeployment {
+
+    Write-Log "Checking for an existing, healthy deployment."
+
+    $reasons = @()
+
+    # --------------------------------------------------------
+    # Scheduled Task
+    # --------------------------------------------------------
+
+    $task = Get-ScheduledTask `
+        -TaskName $TaskName `
+        -ErrorAction SilentlyContinue
+
+    if ($null -eq $task) {
+
+        $reasons += "Scheduled Task not found."
+    }
+    else {
+
+        if ($task.State -eq "Disabled") {
+            $reasons += "Scheduled Task is disabled."
+        }
+
+        if ($task.Principal.UserId -ne "SYSTEM") {
+            $reasons += "Scheduled Task does not run as SYSTEM."
+        }
+
+        $triggerCount = @($task.Triggers).Count
+
+        if ($triggerCount -ne $RotationHours.Count) {
+            $reasons += "Scheduled Task has $triggerCount trigger(s); expected $($RotationHours.Count)."
+        }
+
+        $taskAction = $task.Actions | Select-Object -First 1
+
+        if (
+            $null -eq $taskAction -or
+            $taskAction.Arguments -notlike "*$ScriptPath*" -or
+            $taskAction.Arguments -notlike "*-Action Rotate*"
+        ) {
+            $reasons += "Scheduled Task action does not point to the permanent script with -Action Rotate."
+        }
+    }
+
+    # --------------------------------------------------------
+    # Permanent script version
+    # --------------------------------------------------------
+
+    if (-not (Test-Path $ScriptPath)) {
+
+        $reasons += "Permanent script not found."
+    }
+    else {
+
+        $installedVersion = $null
+
+        $match = Select-String `
+            -Path $ScriptPath `
+            -Pattern '^\$ScriptVersion\s*=\s*"([^"]+)"' `
+            -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+
+        if ($null -ne $match) {
+            $installedVersion = $match.Matches[0].Groups[1].Value
+        }
+
+        if ($installedVersion -ne $ScriptVersion) {
+
+            if ([string]::IsNullOrWhiteSpace($installedVersion)) {
+                $installedVersion = "unknown"
+            }
+
+            $reasons += "Installed script version is $installedVersion; this script is $ScriptVersion."
+        }
+    }
+
+    # --------------------------------------------------------
+    # Images
+    # --------------------------------------------------------
+
+    $images = @(Get-AllImages -FolderPath $ImageFolder)
+
+    if ($images.Count -eq 0) {
+        $reasons += "No images in the image folder root."
+    }
+
+    # --------------------------------------------------------
+    # Result
+    # --------------------------------------------------------
+
+    if ($reasons.Count -eq 0) {
+
+        Write-Log "Existing deployment is healthy and current (version $ScriptVersion, $($images.Count) image(s))."
+
+        return $true
+    }
+
+    foreach ($reason in $reasons) {
+        Write-Log "Install required: $reason"
+    }
+
+    return $false
+}
+
+# ============================================================
+# INSTALL
+# ============================================================
+
+function Install-LockScreenSystem {
+
+    # --------------------------------------------------------
+    # Skip if already deployed (unless -Force)
+    # --------------------------------------------------------
+
+    if ($Force) {
+
+        Write-Log "-Force specified. Skipping existing-deployment check."
+    }
+    elseif (Test-ExistingDeployment) {
+
+        Write-Log "============================================"
+        Write-Log "SKIPPED: Lock screen rotation is already installed and healthy."
+        Write-Log "No changes made. Use -Force to reinstall anyway."
+        Write-Log "To apply new images, use Refresh-LockscreenImages.ps1."
+        Write-Log "============================================"
+
+        return $true
+    }
+
+    Write-Log "Beginning installation/setup."
+
+    # --------------------------------------------------------
+    # STEP 1
+    # --------------------------------------------------------
+
+    Write-Log "STEP 1: Image cleanup."
+
+    if (-not (Invoke-ImageCleanup)) {
+
+        Write-Log `
+            "STEP 1 failed. Installation aborted." `
+            "ERROR"
+
+        return $false
+    }
+
+    # --------------------------------------------------------
+    # STEP 2
+    # --------------------------------------------------------
+
+    Write-Log "STEP 2: Final image verification."
+
+    if (-not (Test-ImageFolder)) {
+
+        Write-Log `
+            "STEP 2 failed. Installation aborted." `
+            "ERROR"
+
+        return $false
+    }
+
+    # --------------------------------------------------------
+    # STEP 3
+    # --------------------------------------------------------
+
+    Write-Log "STEP 3: Set initial lock-screen image."
+
+    if (-not (Invoke-LockScreenRotation -RotationType "InitialDeployment")) {
+
+        Write-Log `
+            "STEP 3 failed. Installation aborted." `
+            "ERROR"
+
+        return $false
+    }
+
+    # --------------------------------------------------------
+    # STEP 4
+    # --------------------------------------------------------
+
+    Write-Log "STEP 4: Install permanent master script."
+
+    if (-not (Install-PermanentScript)) {
+
+        Write-Log `
+            "STEP 4 failed. Installation aborted." `
+            "ERROR"
+
+        return $false
+    }
+
+    # --------------------------------------------------------
+    # STEP 5
+    # --------------------------------------------------------
+
+    Write-Log "STEP 5: Create Scheduled Task disabled."
+
+    if (-not (Remove-ExistingScheduledTask)) {
+
+        Write-Log `
+            "STEP 5 failed while removing old task." `
+            "ERROR"
+
+        return $false
+    }
+
+    if (-not (Install-ScheduledTaskDisabled)) {
+
+        Write-Log `
+            "STEP 5 failed while creating new task." `
+            "ERROR"
+
+        return $false
+    }
+
+    # --------------------------------------------------------
+    # STEP 6
+    # --------------------------------------------------------
+
+    Write-Log "STEP 6: Verify Scheduled Task."
+
+    if (-not (Test-ScheduledTaskConfiguration)) {
+
+        Write-Log `
+            "STEP 6 failed. Task will remain disabled." `
+            "ERROR"
+
+        return $false
+    }
+
+    # --------------------------------------------------------
+    # STEP 7
+    # --------------------------------------------------------
+
+    Write-Log "STEP 7: Enable Scheduled Task."
+
+    if (-not (Enable-RotationTask)) {
+
+        Write-Log `
+            "STEP 7 failed." `
+            "ERROR"
+
+        return $false
+    }
+
+    # --------------------------------------------------------
+    # STEP 8
+    # --------------------------------------------------------
+
+    Write-Log "STEP 8: Final deployment verification."
+
+    if (-not (Test-Path $ScriptPath)) {
+
+        Write-Log `
+            "Permanent script is missing after installation." `
+            "ERROR"
+
+        return $false
+    }
+
+    $finalScript = Get-Item $ScriptPath
+
+    Write-Log `
+        "Permanent script verified: $($finalScript.Length) bytes."
+
+    $finalImages = Get-AllImages -FolderPath $ImageFolder
+
+    Write-Log `
+        "Final image count: $($finalImages.Count)"
+
+    if ($finalImages.Count -eq 0) {
+
+        Write-Log `
+            "No images found during final verification." `
+            "ERROR"
+
+        return $false
+    }
+
+    if (-not (Test-ScheduledTaskConfiguration)) {
+
+        Write-Log `
+            "Final Scheduled Task verification failed." `
+            "ERROR"
+
+        return $false
+    }
+
+    Get-NextScheduledRun
+
+    # --------------------------------------------------------
+    # SUCCESS
+    # --------------------------------------------------------
+
+    Write-Log "============================================"
+    Write-Log "DEPLOYMENT SUCCESSFUL"
+    Write-Log "============================================"
+    Write-Log "Computer: $env:COMPUTERNAME"
+    Write-Log "Images: $($finalImages.Count)"
+    Write-Log "Permanent script: $ScriptPath"
+    Write-Log "Task: $TaskName"
+
+    try {
+
+        $finalTask = Get-ScheduledTask `
+            -TaskName $TaskName `
+            -ErrorAction Stop
+
+        Write-Log "Task state: $($finalTask.State)"
+        Write-Log "Task account: $($finalTask.Principal.UserId)"
+        Write-Log "Task triggers: 12 fixed clock times"
+    }
+    catch {
+    }
+
+    Write-Log "============================================"
+
+    return $true
+}
+
+# ============================================================
+# MAIN
+# ============================================================
+
+Invoke-LogRotation
+
+Initialize-Logging
+
+Write-Log "============================================"
+Write-Log "LOCK SCREEN MASTER SCRIPT START"
+Write-Log "============================================"
+Write-Log "Computer: $env:COMPUTERNAME"
+Write-Log "Action: $Action"
+Write-Log "Script version: $ScriptVersion"
+Write-Log "Force: $Force"
+Write-Log "PowerShell: $($PSVersionTable.PSVersion)"
+Write-Log "Image folder: $ImageFolder"
+Write-Log "Permanent script: $ScriptPath"
+Write-Log "Scheduled Task: $TaskName"
+
+# ------------------------------------------------------------
+# Elevation
+# ------------------------------------------------------------
+
+if (-not (Test-IsElevated)) {
+
+    Write-Log `
+        "This script requires Administrator or SYSTEM privileges." `
+        "ERROR"
+
+    exit 1
+}
+
+# ------------------------------------------------------------
+# Action
+# ------------------------------------------------------------
+
+try {
+
+    switch ($Action) {
+
+        "Install" {
+
+            $result = Install-LockScreenSystem
+
+            if ($result) {
+                exit 0
+            }
+            else {
+                exit 1
+            }
+        }
+
+        "Rotate" {
+
+            $result = Invoke-LockScreenRotation `
+                -RotationType "Scheduled"
+
+            if ($result) {
+                exit 0
+            }
+            else {
+                exit 1
+            }
+        }
+
+        "Remove" {
+
+            $result = Remove-LockScreenConfiguration
+
+            if ($result) {
+                exit 0
+            }
+            else {
+                exit 1
+            }
+        }
+    }
+}
+catch {
+
+    Write-Log `
+        "UNHANDLED SCRIPT ERROR: $($_.Exception.Message)" `
+        "ERROR"
+
+    Write-Log `
+        "Stack: $($_.ScriptStackTrace)" `
+        "ERROR"
+
+    exit 1
+}
