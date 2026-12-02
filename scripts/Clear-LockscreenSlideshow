@@ -1,0 +1,74 @@
+<#
+.SYNOPSIS
+    Deletes the lock-screen images from the image folder.
+
+.DESCRIPTION
+    Run as SYSTEM (for example from an RMM, Group Policy or Intune) before
+    pushing a new image set.
+    - Only deletes image files (jpg, jpeg, png, bmp, gif); leaves the folder
+      and anything else intact.
+    - Creates the folder if it doesn't exist, so the file transfer has a target.
+    - Exit 0 = success, Exit 1 = one or more files couldn't be removed.
+
+.PARAMETER TargetPath
+    The image folder. Must match the master script's -ImageFolder.
+
+.PARAMETER DryRun
+    Log what would be deleted without deleting anything.
+
+.EXAMPLE
+    .\Clear-LockscreenSlideshow.ps1 -DryRun
+#>
+
+[CmdletBinding()]
+param (
+    [string]$TargetPath = 'C:\ProgramData\Lockscreen\Slideshow',
+
+    [switch]$DryRun
+)
+
+$Extensions = @('.jpg', '.jpeg', '.png', '.bmp', '.gif')
+
+Write-Output "Target folder: $TargetPath"
+
+if (-not (Test-Path -Path $TargetPath)) {
+    Write-Output "Folder not found. Creating it so the new images have a destination."
+    New-Item -Path $TargetPath -ItemType Directory -Force | Out-Null
+    exit 0
+}
+
+$images = Get-ChildItem -Path $TargetPath -File -ErrorAction SilentlyContinue |
+          Where-Object { $Extensions -contains $_.Extension.ToLower() }
+
+if (-not $images) {
+    Write-Output "No images found. Nothing to delete."
+    exit 0
+}
+
+Write-Output "Found $($images.Count) image(s)."
+$failed = 0
+
+foreach ($img in $images) {
+    if ($DryRun) {
+        Write-Output "[DRY RUN] Would delete: $($img.Name)"
+        continue
+    }
+    try {
+        Remove-Item -Path $img.FullName -Force -ErrorAction Stop
+        Write-Output "Deleted: $($img.Name)"
+    }
+    catch {
+        Write-Output "FAILED: $($img.Name) - $($_.Exception.Message)"
+        $failed++
+    }
+}
+
+$remaining = (Get-ChildItem -Path $TargetPath -File -ErrorAction SilentlyContinue |
+              Where-Object { $Extensions -contains $_.Extension.ToLower() }).Count
+Write-Output "Done. Images remaining in folder: $remaining"
+
+if ($failed -gt 0) {
+    Write-Output "$failed file(s) could not be deleted."
+    exit 1
+}
+exit 0
