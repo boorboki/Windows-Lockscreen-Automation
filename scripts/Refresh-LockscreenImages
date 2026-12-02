@@ -1,0 +1,103 @@
+<#
+.SYNOPSIS
+    Applies a newly transferred image set on endpoints that already have the
+    rotation task installed.
+
+.DESCRIPTION
+    Run AFTER the new images are transferred (and after Clear-LockscreenSlideshow.ps1).
+    - Moves images from any subfolders into the image folder root (where Rotate looks).
+    - Removes leftover subfolders and ZIP files.
+    - Verifies images exist.
+    - Starts the existing Scheduled Task so a new image applies immediately.
+    Does not modify the Scheduled Task or the installed master script.
+    Exit 0 = success, Exit 1 = failure.
+
+.PARAMETER ImageFolder
+    The image folder. Must match the master script's -ImageFolder.
+
+.PARAMETER TaskName
+    The Scheduled Task name. Must match the master script's -TaskName.
+#>
+
+[CmdletBinding()]
+param (
+    [string]$ImageFolder = 'C:\ProgramData\Lockscreen\Slideshow',
+
+    [string]$TaskName = 'Lock Screen Image Rotation'
+)
+
+$ImageFolder = $ImageFolder.TrimEnd('\')
+$Extensions  = @('.jpg', '.jpeg', '.png', '.bmp', '.gif')
+
+function Get-RootImages {
+    @(Get-ChildItem -Path $ImageFolder -File -ErrorAction SilentlyContinue |
+      Where-Object { $Extensions -contains $_.Extension.ToLower() })
+}
+
+if (-not (Test-Path $ImageFolder)) {
+    Write-Output "Image folder not found: $ImageFolder"
+    exit 1
+}
+
+# Flatten images from subfolders into the root
+$Nested = Get-ChildItem -Path $ImageFolder -File -Recurse -ErrorAction SilentlyContinue |
+          Where-Object { $_.DirectoryName -ne $ImageFolder -and $Extensions -contains $_.Extension.ToLower() }
+
+foreach ($Img in $Nested) {
+    $Dest = Join-Path $ImageFolder $Img.Name
+    $i = 1
+    while (Test-Path $Dest) {
+        $Dest = Join-Path $ImageFolder ("{0}-{1}{2}" -f $Img.BaseName, $i, $Img.Extension)
+        $i++
+    }
+    try {
+        Move-Item -Path $Img.FullName -Destination $Dest -Force -ErrorAction Stop
+        Write-Output "Moved to root: $($Img.Name)"
+    }
+    catch {
+        Write-Output "FAILED to move $($Img.FullName): $($_.Exception.Message)"
+    }
+}
+
+# Remove leftover subfolders and ZIPs
+Get-ChildItem -Path $ImageFolder -Directory -ErrorAction SilentlyContinue |
+    ForEach-Object {
+        try { Remove-Item $_.FullName -Recurse -Force -ErrorAction Stop; Write-Output "Removed subfolder: $($_.Name)" }
+        catch { Write-Output "Could not remove subfolder $($_.Name): $($_.Exception.Message)" }
+    }
+
+Get-ChildItem -Path $ImageFolder -Filter '*.zip' -File -ErrorAction SilentlyContinue |
+    ForEach-Object {
+        try { Remove-Item $_.FullName -Force -ErrorAction Stop; Write-Output "Removed ZIP: $($_.Name)" }
+        catch { Write-Output "Could not remove ZIP $($_.Name): $($_.Exception.Message)" }
+    }
+
+# Verify images
+$Images = Get-RootImages
+if ($Images.Count -eq 0) {
+    Write-Output "No images in $ImageFolder after cleanup. Check the file transfer."
+    exit 1
+}
+Write-Output "Images ready: $($Images.Count)"
+
+# Trigger an immediate rotation using the existing task
+$Task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($null -eq $Task) {
+    Write-Output "Scheduled Task '$TaskName' not found. Run the master script Install on this machine."
+    exit 1
+}
+if ($Task.State -eq 'Disabled') {
+    Write-Output "Scheduled Task is disabled. Images are staged but no rotation was triggered."
+    exit 1
+}
+
+try {
+    Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    Write-Output "Scheduled Task started. New image should apply shortly."
+}
+catch {
+    Write-Output "Images staged, but the task could not be started: $($_.Exception.Message)"
+    exit 1
+}
+
+exit 0
